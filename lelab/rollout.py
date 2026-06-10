@@ -118,6 +118,11 @@ def _resolve_policy_path(policy_ref: str) -> str:
     resolved local path."""
     if Path(policy_ref).is_dir():
         return policy_ref
+    from .jobs import resolve_external_checkpoint_path
+
+    external_path = resolve_external_checkpoint_path(policy_ref)
+    if external_path is not None:
+        return external_path
     m = _HUB_REF_RE.match(policy_ref)
     if not m:
         raise ValueError(f"Unrecognised policy ref: {policy_ref!r}")
