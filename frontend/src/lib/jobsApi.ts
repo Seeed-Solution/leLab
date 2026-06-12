@@ -265,6 +265,8 @@ export interface RunnerHardwareResponse {
 
 export interface SeeedCloudConfig {
   configured: boolean;
+  authenticated: boolean;
+  auth_error: string | null;
   api_url: string;
   web_url: string;
 }
