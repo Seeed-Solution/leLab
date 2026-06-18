@@ -108,7 +108,7 @@ class JobRecord(BaseModel):
     exit_code: int | None = None
     error_message: str | None = None
     metrics: TrainingMetrics = TrainingMetrics()
-    runner: Literal["local", "hf_cloud", "seeed_cloud", "external"] = "local"
+    runner: Literal["local", "hf_cloud", "imported", "seeed_cloud", "external"] = "local"
     # PID of the detached subprocess (local runner only); survives uvicorn
     # --reload so a fresh registry can re-attach by tailing the log file.
     process_pid: int | None = None
@@ -585,19 +585,10 @@ _CLOUD_CKPT_TTL_SECONDS = 30.0
 _CKPT_PATH_RE = re.compile(r"^checkpoints/(\d+)/pretrained_model/config\.json$")
 
 
-def _list_hub_checkpoints(api, repo_id: str) -> list[JobCheckpoint]:
-    """List checkpoints by introspecting the model repo file tree.
-
-    The ref preserves the original directory name (zero-padded by
-    lerobot — e.g. 000050) so downstream consumers can rebuild the Hub
-    path verbatim. JobCheckpoint.step is the int form for sorting and
-    UI display."""
-    try:
-        files = api.list_repo_files(repo_id, repo_type="model")
-    except Exception:
-        # Repo may not exist yet (training just started, sidecar hasn't
-        # uploaded anything). Treat as no checkpoints.
-        return []
+def _hub_checkpoints_from_files(files, repo_id: str) -> list[JobCheckpoint]:
+    """Parse a repo file listing into checkpoints. The ref preserves the
+    original zero-padded directory name (e.g. 000050); JobCheckpoint.step is
+    the int form for sorting and UI display."""
     seen: dict[int, JobCheckpoint] = {}
     for path in files:
         m = _CKPT_PATH_RE.match(path)
@@ -615,10 +606,54 @@ def _list_hub_checkpoints(api, repo_id: str) -> list[JobCheckpoint]:
     return out
 
 
+def _list_imported_local(path: str) -> list[JobCheckpoint]:
+    """Auto-detect the layout of an imported local directory.
+
+    A checkpoints/<step>/pretrained_model tree → reuse _list_local_checkpoints.
+    Otherwise, if the dir itself is a pretrained_model (config.json present) →
+    a single step-0 checkpoint. Neither → empty (source moved/unusable)."""
+    tree = _list_local_checkpoints(path)
+    if tree:
+        return tree
+    if (Path(path) / "config.json").is_file():
+        return [JobCheckpoint(step=0, source="local", ref=str(Path(path).resolve()))]
+    return []
+
+
+def _list_imported_hub(api, repo_id: str) -> list[JobCheckpoint]:
+    """Auto-detect the layout of an imported Hub model repo.
+
+    A checkpoints/<step>/pretrained_model tree → reuse the tree parse.
+    Otherwise, a root config.json → a single step-0 checkpoint with a
+    'repo@root' ref (the whole repo is the pretrained_model)."""
+    try:
+        files = api.list_repo_files(repo_id, repo_type="model")
+    except Exception:
+        return []
+    tree = _hub_checkpoints_from_files(files, repo_id)
+    if tree:
+        return tree
+    if "config.json" in files:
+        return [JobCheckpoint(step=0, source="hub", ref=f"{repo_id}@root")]
+    return []
+
+
+def _list_hub_checkpoints(api, repo_id: str) -> list[JobCheckpoint]:
+    """List checkpoints by introspecting the model repo file tree."""
+    try:
+        files = api.list_repo_files(repo_id, repo_type="model")
+    except Exception:
+        # Repo may not exist yet (training just started, sidecar hasn't
+        # uploaded anything). Treat as no checkpoints.
+        return []
+    return _hub_checkpoints_from_files(files, repo_id)
+
+
 _LANGUAGE_CONDITIONED_POLICY_TYPES = {"smolvla", "pi0", "pi0_fast", "pi05"}
 
 
 _HUB_CKPT_REF_RE = re.compile(r"^(?P<repo>[^@]+)@checkpoints/(?P<step_dir>\d+)$")
+_HUB_ROOT_REF_RE = re.compile(r"^(?P<repo>[^@]+)@root$")
 _EXTERNAL_CKPT_REF_RE = re.compile(r"^seeed-cloud://(?P<provider>[^/]+)/(?P<job_id>[^/]+)/(?P<step>\d+)$")
 
 
@@ -715,34 +750,35 @@ def resolve_external_checkpoint_path(policy_ref: str) -> str | None:
     return str(resolved)
 
 
-def _read_checkpoint_config(record: JobRecord, ckpt: JobCheckpoint) -> dict[str, object]:
+def _read_checkpoint_config(ckpt: JobCheckpoint) -> dict[str, object]:
     """Load the pretrained_model/config.json for one checkpoint.
 
-    Local refs carry the absolute directory path; cloud refs carry the
-    Hub-side `<repo>@checkpoints/<step_dir>` where `<step_dir>` keeps
-    lerobot's zero-padded form (e.g. 000050) so we can reconstruct the
-    exact path-in-repo without a second list_repo_files call."""
+    Keyed on the checkpoint's own source/ref shape so it works for training
+    jobs and imports alike:
+      * local  → ckpt.ref is the absolute pretrained_model dir.
+      * hub    → 'repo@checkpoints/<step_dir>' (a tree) or 'repo@root' (a flat
+                 model repo); both resolve via hf_hub_download.
+    """
+    if ckpt.source == "local":
+        with open(Path(ckpt.ref) / "config.json") as f:
+            return json.load(f)
     external_path = resolve_external_checkpoint_path(ckpt.ref)
     if external_path is not None:
-        config_path = Path(external_path) / "config.json"
-        with open(config_path) as f:
+        with open(Path(external_path) / "config.json") as f:
             return json.load(f)
-    if record.runner == "local":
-        config_path = Path(ckpt.ref) / "config.json"
-        with open(config_path) as f:
-            return json.load(f)
-    m = _HUB_CKPT_REF_RE.match(ckpt.ref)
-    if not m:
-        raise ValueError(f"Bad cloud ref: {ckpt.ref!r}")
-    repo_id = m.group("repo")
-    step_dir = m.group("step_dir")
     from huggingface_hub import hf_hub_download
 
-    local_path = hf_hub_download(
-        repo_id=repo_id,
-        filename=f"checkpoints/{step_dir}/pretrained_model/config.json",
-        repo_type="model",
-    )
+    m = _HUB_CKPT_REF_RE.match(ckpt.ref)
+    if m:
+        repo_id = m.group("repo")
+        filename = f"checkpoints/{m.group('step_dir')}/pretrained_model/config.json"
+    else:
+        m = _HUB_ROOT_REF_RE.match(ckpt.ref)
+        if not m:
+            raise ValueError(f"Bad hub ref: {ckpt.ref!r}")
+        repo_id = m.group("repo")
+        filename = "config.json"
+    local_path = hf_hub_download(repo_id=repo_id, filename=filename, repo_type="model")
     with open(local_path) as f:
         return json.load(f)
 
@@ -1017,6 +1053,69 @@ class JobRegistry:
         self._notify_change()
         return record
 
+    def register_imported(self, source: str, name: str | None = None) -> JobRecord:
+        """Register an externally-trained model as a pointer-only pseudo-job.
+
+        `source` is either an existing local directory (its path is stored in
+        output_dir) or, failing that, a Hugging Face repo id (stored in
+        hf_repo_id). The source must expose at least one checkpoint under the
+        auto-detect rules, else ValueError. Nothing is copied; delete only
+        removes the pointer."""
+        src = source.strip()
+        if not src:
+            raise ValueError("source is required")
+
+        local_path = Path(src).expanduser()
+        if local_path.is_dir():
+            resolved = str(local_path.resolve())
+            ckpts = _list_imported_local(resolved)
+            output_dir, hf_repo_id = resolved, None
+            label = local_path.name or resolved
+        else:
+            from .utils.hf_auth import shared_hf_api
+
+            ckpts = _list_imported_hub(shared_hf_api(), src)
+            output_dir, hf_repo_id = "", src
+            label = src
+
+        if not ckpts:
+            raise ValueError(
+                f"No usable model at {src!r}. For a local path, expected a "
+                "pretrained_model (config.json) or a checkpoints/<step>/"
+                "pretrained_model tree. For a Hugging Face repo, the repo may "
+                "not exist, be private without auth, or lack a model config."
+            )
+
+        # Best-effort policy type for the display name; inference reads the
+        # real config from the checkpoint, so a wrong guess here is harmless.
+        # Imported pseudo-jobs may point at a generic model repo whose config
+        # type is not accepted by the offline training request validator.
+        policy_type = "model"
+        with contextlib.suppress(Exception):
+            policy_type = str(_read_checkpoint_config(ckpts[-1]).get("type") or "model")
+        try:
+            imported_config = TrainingRequest(dataset_repo_id="(imported)", policy_type=policy_type)
+        except Exception:
+            imported_config = TrainingRequest(dataset_repo_id="(imported)")
+
+        job_id = _generate_job_id(imported_config.policy_type, "imported")
+        record = JobRecord(
+            id=job_id,
+            name=name or f"Imported · {label}",
+            state="done",
+            config=imported_config,
+            output_dir=output_dir,
+            started_at=time.time(),
+            ended_at=time.time(),
+            runner="imported",
+            hf_repo_id=hf_repo_id,
+        )
+        with self._lock:
+            self._records[job_id] = record
+            self._persist(record, force=True)
+        self._notify_change()
+        return record
+
     def attach_external(self, provider_id: str, remote_job_id: str) -> JobRecord:
         if provider_id != SEEED_CLOUD_PROVIDER_ID:
             raise ValueError("only seeed_cloud provider attach is supported")
@@ -1174,19 +1273,16 @@ class JobRegistry:
                 return []
             out: list[LogLine] = []
             for item in list_logs(record.external_job_id):
-                content = str(getattr(item, "content", "") or "").rstrip("\r")
-                if not content.strip():
-                    continue
                 timestamp = _parse_external_timestamp(getattr(item, "created_at", None)) or time.time()
-                out.append(LogLine(timestamp=timestamp, message=content))
+                out.append(LogLine(timestamp=timestamp, message=str(getattr(item, "content", ""))))
             return out
         except Exception as exc:
             logger.debug("Failed to read external logs for %s: %s", record.id, exc)
             return []
 
     def _write_log_lines(self, job_id: str, logs: builtins.list[LogLine]) -> None:
-        path = _job_log_path(self._output_root, job_id)
         try:
+            path = _job_log_path(self._output_root, job_id)
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("w") as f:
                 for line in logs:
@@ -1206,9 +1302,9 @@ class JobRegistry:
             if record is None:
                 raise JobNotFoundError(job_id)
         if record.runner in {"seeed_cloud", "external"} and record.external_provider and record.external_job_id:
-            points = self._read_external_metrics_history(record)
-            if points:
-                return points
+            external = self._read_external_metrics_history(record)
+            if external:
+                return external
         path = _job_log_path(self._output_root, job_id)
         if not path.exists():
             return []
@@ -1279,18 +1375,11 @@ class JobRegistry:
             logger.debug("Failed to read external metrics history for %s: %s", record.id, exc)
             return []
 
-    def list_checkpoints(self, job_id: str) -> builtins.list[JobCheckpoint]:
-        """Return checkpoints saved for this job, ascending by step.
-
-        Local jobs: scan <output_dir>/checkpoints/<step>/pretrained_model/
-        for valid checkpoint dirs. The 'last' symlink is ignored — we sort
-        by step and the latest is just max(step).
-        Cloud jobs: introspect the Hub model repo file tree (30s TTL cache).
-        """
-        with self._lock:
-            record = self._records.get(job_id)
-        if record is None:
-            raise JobNotFoundError(job_id)
+    def _checkpoints_for(self, record: JobRecord) -> builtins.list[JobCheckpoint]:
+        if record.runner == "imported":
+            if record.hf_repo_id:
+                return self._list_cloud_cached(record.hf_repo_id, _list_imported_hub)
+            return _list_imported_local(record.output_dir)
         if record.runner == "local":
             return _list_local_checkpoints(record.output_dir)
         if record.runner in {"seeed_cloud", "external"} and record.external_provider and record.external_job_id:
@@ -1328,23 +1417,38 @@ class JobRegistry:
             logger.debug("Failed to list external checkpoints for %s: %s", record.id, exc)
             return []
 
-    def _list_cloud_cached(self, repo_id: str | None) -> builtins.list[JobCheckpoint]:
+    def list_checkpoints(self, job_id: str) -> builtins.list[JobCheckpoint]:
+        """Return checkpoints saved for this job, ascending by step.
+
+        Local jobs scan <output_dir>/checkpoints/. Cloud jobs introspect the
+        Hub repo (30s TTL cache). Imported jobs auto-detect single-model vs
+        checkpoints-tree from their local path or Hub repo id."""
+        with self._lock:
+            record = self._records.get(job_id)
+        if record is None:
+            raise JobNotFoundError(job_id)
+        return self._checkpoints_for(record)
+
+    def _list_cloud_cached(
+        self, repo_id: str | None, fetch=_list_hub_checkpoints
+    ) -> builtins.list[JobCheckpoint]:
+        """30s-TTL cache over a hub checkpoint listing. `fetch(api, repo_id)`
+        defaults to the training-job tree scan; imported hub models pass
+        `_list_imported_hub` so they share the same cache + rate-limit budget."""
         if not repo_id:
             return []
-        from .utils.hf_auth import shared_hf_api  # lazy: keeps unit-test imports cheap
-
         now = time.time()
         cached = self._cloud_ckpt_cache.get(repo_id)
         if cached is not None and cached[0] > now:
             return cached[1]
-        result = _list_hub_checkpoints(shared_hf_api(), repo_id)
+        from .utils.hf_auth import shared_hf_api  # lazy: keeps unit-test imports cheap
+
+        result = fetch(shared_hf_api(), repo_id)
         self._cloud_ckpt_cache[repo_id] = (now + _CLOUD_CKPT_TTL_SECONDS, result)
         return result
 
     def _count_checkpoints(self, record: JobRecord) -> int:
-        if record.runner == "local":
-            return len(_list_local_checkpoints(record.output_dir))
-        return len(self._list_cloud_cached(record.hf_repo_id))
+        return len(self._checkpoints_for(record))
 
     def get_policy_config_summary(self, job_id: str, step: int) -> dict[str, object]:
         """Read the checkpoint's pretrained_model/config.json and return only
@@ -1358,7 +1462,7 @@ class JobRegistry:
         match = next((c for c in ckpts if c.step == step), None)
         if match is None:
             raise FileNotFoundError(f"No checkpoint at step {step} for job {record.id}")
-        cfg = _read_checkpoint_config(record, match)
+        cfg = _read_checkpoint_config(match)
         policy_type = cfg.get("type")
         image_features: dict[str, dict[str, int]] = {}
         for full_name, feat in (cfg.get("input_features") or {}).items():

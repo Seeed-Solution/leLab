@@ -151,3 +151,54 @@ def test_recording_phase_rerecord_only_when_requested(events, should_rerecord) -
     from lelab.record import _recording_phase_should_rerecord
 
     assert _recording_phase_should_rerecord(events) is should_rerecord
+
+
+def test_build_camera_configs_uses_default_backend_when_unset() -> None:
+    from lelab.record import _build_camera_configs
+    from lerobot.cameras.configs import Cv2Backends
+
+    cameras = {"cam": {"type": "opencv", "camera_index": 0, "width": 640, "height": 480, "fps": 30}}
+    configs = _build_camera_configs(cameras, Cv2Backends.AVFOUNDATION)
+
+    assert configs["cam"].backend == Cv2Backends.AVFOUNDATION
+    assert configs["cam"].fourcc is None
+    assert configs["cam"].index_or_path == 0
+
+
+def test_build_camera_configs_passes_fourcc_through() -> None:
+    from lelab.record import _build_camera_configs
+    from lerobot.cameras.configs import Cv2Backends
+
+    cameras = {"cam": {"type": "opencv", "camera_index": 0, "fourcc": "MJPG"}}
+    configs = _build_camera_configs(cameras, Cv2Backends.ANY)
+
+    assert configs["cam"].fourcc == "MJPG"
+
+
+def test_build_camera_configs_explicit_backend_overrides_default() -> None:
+    from lelab.record import _build_camera_configs
+    from lerobot.cameras.configs import Cv2Backends
+
+    cameras = {"cam": {"type": "opencv", "camera_index": 0, "backend": "V4L2"}}
+    configs = _build_camera_configs(cameras, Cv2Backends.AVFOUNDATION)
+
+    assert configs["cam"].backend == Cv2Backends.V4L2
+
+
+def test_build_camera_configs_invalid_backend_raises() -> None:
+    from lelab.record import _build_camera_configs
+    from lerobot.cameras.configs import Cv2Backends
+
+    cameras = {"cam": {"type": "opencv", "camera_index": 0, "backend": "NOPE"}}
+    with pytest.raises(KeyError):
+        _build_camera_configs(cameras, Cv2Backends.ANY)
+
+
+def test_build_camera_configs_skips_non_opencv_type() -> None:
+    from lelab.record import _build_camera_configs
+    from lerobot.cameras.configs import Cv2Backends
+
+    cameras = {"cam": {"type": "realsense", "camera_index": 0}}
+    configs = _build_camera_configs(cameras, Cv2Backends.ANY)
+
+    assert configs == {}
